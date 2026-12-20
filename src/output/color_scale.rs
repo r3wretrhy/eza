@@ -160,13 +160,13 @@ fn update_information_recursively(
             Extremes::update(size, &mut information.size);
         }
 
-        // We don't want to recurse into . and .., but still want to list them, therefore bypass
-        // the dot_filter.
-        if file.is_directory()
-            && r.is_some_and(|x| !x.is_too_deep(depth.0))
-            && file.name != "."
-            && file.name != ".."
-        {
+        // Synthetic `.` and `..` rows (`-a` twice) are only there to be printed.
+        // Walking them loops. A path the user asked to list can itself be
+        // named `.` or `..` — tree mode lists that directory — and that one
+        // still has to be walked, or nested files never join the colour-scale
+        // range and `--color-scale=age` paints the whole tree one colour.
+        // `is_all_all` marks only the synthetic rows.
+        if file.is_directory() && r.is_some_and(|x| !x.is_too_deep(depth.0)) && !file.is_all_all {
             match file.read_dir() {
                 Ok(dir) => {
                     let files: Vec<File<'_>> = dir
@@ -260,4 +260,110 @@ fn adjust_luminance(color: Colour, x: f32, min_l: f32) -> Colour {
         (adjusted_rgb.green * 255.0).round() as u8,
         (adjusted_rgb.blue * 255.0).round() as u8,
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use std::fs::{self, File as FsFile};
+    use std::path::PathBuf;
+    use std::time::{Duration, SystemTime, UNIX_EPOCH};
+
+    use super::*;
+    use crate::fs::File;
+    use crate::fs::dir_action::RecurseOptions;
+
+    struct TempDir(PathBuf);
+
+    impl Drop for TempDir {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.0);
+        }
+    }
+
+    fn set_mtime(path: &std::path::Path, unix_secs: u64) {
+        let file = FsFile::options().write(true).open(path).unwrap();
+        file.set_modified(UNIX_EPOCH + Duration::from_secs(unix_secs))
+            .unwrap();
+    }
+
+    /// Two files years apart under a directory whose own mtime is "now".
+    fn sample_tree() -> TempDir {
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let root = std::env::temp_dir().join(format!("eza-color-scale-{nanos}"));
+        fs::create_dir(&root).unwrap();
+        let old = root.join("old.txt");
+        let new = root.join("new.txt");
+        fs::write(&old, b"old").unwrap();
+        fs::write(&new, b"new").unwrap();
+        // 2010-01-01 and 2024-01-01 UTC. Far enough apart that an f32
+        // millisecond timestamp cannot collapse them into one extreme.
+        set_mtime(&old, 1_262_304_000);
+        set_mtime(&new, 1_704_067_200);
+        TempDir(root)
+    }
+
+    fn age_span(root_name: &str, dots: DotFilter) -> (f32, f32) {
+        let tmp = sample_tree();
+        let listed = File::from_args(
+            tmp.0.clone(),
+            None,
+            Some(root_name.to_string()),
+            false,
+            false,
+            None,
+        );
+        let info = ColorScaleInformation::from_color_scale(
+            ColorScaleOptions {
+                mode: ColorScaleMode::Gradient,
+                min_luminance: 40,
+                size: false,
+                age: true,
+            },
+            std::slice::from_ref(&listed),
+            dots,
+            None,
+            false,
+            Some(RecurseOptions {
+                tree: true,
+                max_depth: None,
+            }),
+        )
+        .expect("gradient mode returns scale information");
+        let range = info.modified.expect("modified extremes");
+        (range.min, range.max)
+    }
+
+    fn assert_spread(min: f32, max: f32) {
+        assert!(
+            max - min > 1_000_000.0,
+            "age range collapsed to one timestamp ({min}..{max}); nested files were left out"
+        );
+    }
+
+    #[test]
+    fn tree_root_dot_includes_children_in_age_range() {
+        let (min, max) = age_span(".", DotFilter::JustFiles);
+        assert_spread(min, max);
+    }
+
+    #[test]
+    fn tree_root_dotdot_includes_children_in_age_range() {
+        let (min, max) = age_span("..", DotFilter::JustFiles);
+        assert_spread(min, max);
+    }
+
+    #[test]
+    fn tree_named_root_includes_children_in_age_range() {
+        let (min, max) = age_span("project", DotFilter::JustFiles);
+        assert_spread(min, max);
+    }
+
+    #[test]
+    fn tree_dot_with_synthetic_dots_does_not_loop() {
+        let (min, max) = age_span(".", DotFilter::DotfilesAndDots);
+        assert_spread(min, max);
+    }
 }
